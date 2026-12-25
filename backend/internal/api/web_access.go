@@ -25,3 +25,11 @@ func (s *Server) saveProjectWebAccess(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
+
+func (s *Server) deleteProjectWebAccess(w http.ResponseWriter, r *http.Request) {
+	if err := s.service.DeleteProjectWebAccess(r.Context(), r.PathValue("key")); err != nil {
+		writeError(w, http.StatusBadRequest, "WEB_ACCESS_DELETE_FAILED", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

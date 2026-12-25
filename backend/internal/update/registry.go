@@ -8,12 +8,16 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 )
 
 const manifestAccept = "application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json"
+
+var bearerParamPattern = regexp.MustCompile(`([A-Za-z0-9_-]+)=("([^"\\]|\\.)*"|[^,\s]+)`)
 
 type RegistryChecker struct {
 	mu     sync.RWMutex
@@ -69,54 +73,135 @@ func (c *RegistryChecker) httpClient() *http.Client {
 }
 
 func (c *RegistryChecker) Digest(ctx context.Context, image string, dockerHubMirrors ...string) (string, error) {
-	registry, repository, tag, err := parseReference(image)
+	digests, err := c.Digests(ctx, image, dockerHubMirrors...)
 	if err != nil {
 		return "", err
+	}
+	return digests[0], nil
+}
+
+// Digests returns the canonical remote manifest digest and, for multi-arch
+// manifest lists / OCI indexes, the matching host-platform child manifest
+// digest as well so local RepoDigests match regardless of whether Docker
+// recorded the list digest or the platform digest.
+func (c *RegistryChecker) Digests(ctx context.Context, image string, dockerHubMirrors ...string) ([]string, error) {
+	registry, repository, tag, err := parseReference(image)
+	if err != nil {
+		return nil, err
 	}
 	var failures []error
 	for _, baseURL := range registryEndpoints(registry, dockerHubMirrors) {
-		digest, digestErr := c.digestFromEndpoint(ctx, baseURL, repository, tag)
-		if digestErr == nil {
-			return digest, nil
+		digests, digestErr := c.digestsFromEndpoint(ctx, baseURL, repository, tag)
+		if digestErr == nil && len(digests) > 0 {
+			return digests, nil
 		}
-		failures = append(failures, digestErr)
+		if digestErr != nil {
+			failures = append(failures, digestErr)
+		}
 	}
-	return "", errors.Join(failures...)
+	return nil, errors.Join(failures...)
 }
 
-func (c *RegistryChecker) digestFromEndpoint(ctx context.Context, baseURL, repository, tag string) (string, error) {
+func (c *RegistryChecker) digestsFromEndpoint(ctx context.Context, baseURL, repository, tag string) ([]string, error) {
 	endpoint := strings.TrimRight(baseURL, "/") + "/v2/" + repository + "/manifests/" + url.PathEscape(tag)
-	request, _ := http.NewRequestWithContext(ctx, http.MethodHead, endpoint, nil)
-	request.Header.Set("Accept", manifestAccept)
-	client := c.httpClient()
-	response, err := client.Do(request)
+	response, token, err := c.doManifestRequest(ctx, http.MethodHead, endpoint, "")
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer response.Body.Close()
-	if response.StatusCode == http.StatusUnauthorized {
-		challenge := response.Header.Get("WWW-Authenticate")
-		token, tokenErr := c.token(ctx, challenge)
-		if tokenErr != nil {
-			return "", tokenErr
-		}
-		request, _ = http.NewRequestWithContext(ctx, http.MethodHead, endpoint, nil)
-		request.Header.Set("Accept", manifestAccept)
-		request.Header.Set("Authorization", "Bearer "+token)
-		response, err = client.Do(request)
-		if err != nil {
-			return "", err
-		}
-		defer response.Body.Close()
-	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return "", fmt.Errorf("registry returned %s", response.Status)
+		return nil, fmt.Errorf("registry returned %s", response.Status)
 	}
 	digest := strings.TrimSpace(response.Header.Get("Docker-Content-Digest"))
 	if digest == "" {
-		return "", errors.New("registry did not return Docker-Content-Digest")
+		return nil, errors.New("registry did not return Docker-Content-Digest")
 	}
-	return digest, nil
+	result := []string{digest}
+	contentType := strings.ToLower(response.Header.Get("Content-Type"))
+	if strings.Contains(contentType, "manifest.list") || strings.Contains(contentType, "image.index") {
+		if platformDigest := c.platformManifestDigest(ctx, endpoint, token); platformDigest != "" && platformDigest != digest {
+			result = append(result, platformDigest)
+		}
+	}
+	return result, nil
+}
+
+func (c *RegistryChecker) doManifestRequest(ctx context.Context, method, endpoint, existingToken string) (*http.Response, string, error) {
+	client := c.httpClient()
+	token := existingToken
+	for attempt := 0; attempt < 2; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, method, endpoint, nil)
+		if err != nil {
+			return nil, token, err
+		}
+		req.Header.Set("Accept", manifestAccept)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, token, err
+		}
+		if resp.StatusCode == http.StatusUnauthorized && token == "" {
+			challenge := resp.Header.Get("WWW-Authenticate")
+			resp.Body.Close()
+			fetched, tokenErr := c.token(ctx, challenge)
+			if tokenErr != nil {
+				return nil, "", tokenErr
+			}
+			token = fetched
+			req, err = http.NewRequestWithContext(ctx, method, endpoint, nil)
+			if err != nil {
+				return nil, token, err
+			}
+			req.Header.Set("Accept", manifestAccept)
+			req.Header.Set("Authorization", "Bearer "+token)
+			resp, err = client.Do(req)
+			if err != nil {
+				return nil, token, err
+			}
+		}
+		if attempt == 0 && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout) {
+			resp.Body.Close()
+			select {
+			case <-ctx.Done():
+				return nil, token, ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+			}
+			continue
+		}
+		return resp, token, nil
+	}
+	return nil, token, errors.New("registry request retries exhausted")
+}
+
+func (c *RegistryChecker) platformManifestDigest(ctx context.Context, endpoint, token string) string {
+	resp, _, err := c.doManifestRequest(ctx, http.MethodGet, endpoint, token)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ""
+	}
+	var index struct {
+		Manifests []struct {
+			Digest   string `json:"digest"`
+			Platform struct {
+				OS           string `json:"os"`
+				Architecture string `json:"architecture"`
+			} `json:"platform"`
+		} `json:"manifests"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&index); err != nil {
+		return ""
+	}
+	for _, entry := range index.Manifests {
+		if entry.Platform.OS == runtime.GOOS && entry.Platform.Architecture == runtime.GOARCH && strings.TrimSpace(entry.Digest) != "" {
+			return strings.TrimSpace(entry.Digest)
+		}
+	}
+	return ""
 }
 
 func registryEndpoints(registry string, dockerHubMirrors []string) []string {
@@ -144,17 +229,25 @@ func registryEndpoints(registry string, dockerHubMirrors []string) []string {
 	return result
 }
 
+func parseBearerChallenge(challenge string) map[string]string {
+	values := map[string]string{}
+	rest := challenge[len("Bearer "):]
+	for _, match := range bearerParamPattern.FindAllStringSubmatch(rest, -1) {
+		key := strings.ToLower(strings.TrimSpace(match[1]))
+		value := strings.TrimSpace(match[2])
+		if len(value) >= 2 && strings.HasPrefix(value, `"`) && strings.HasSuffix(value, `"`) {
+			value = strings.ReplaceAll(value[1:len(value)-1], `\"`, `"`)
+		}
+		values[key] = value
+	}
+	return values
+}
+
 func (c *RegistryChecker) token(ctx context.Context, challenge string) (string, error) {
 	if !strings.HasPrefix(strings.ToLower(challenge), "bearer ") {
 		return "", errors.New("unsupported registry authentication challenge")
 	}
-	values := map[string]string{}
-	for _, part := range strings.Split(challenge[len("Bearer "):], ",") {
-		key, value, ok := strings.Cut(strings.TrimSpace(part), "=")
-		if ok {
-			values[strings.ToLower(key)] = strings.Trim(value, `"`)
-		}
-	}
+	values := parseBearerChallenge(challenge)
 	realm := values["realm"]
 	parsed, err := url.Parse(realm)
 	if err != nil || parsed.Scheme != "https" || parsed.Host == "" {

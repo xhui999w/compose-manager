@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -41,19 +43,23 @@ func (s *Server) routes(static http.Handler) {
 	s.mux.HandleFunc("POST /api/v1/auth/setup", s.authSetup)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.authLogin)
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.authLogout)
+	s.mux.HandleFunc("POST /api/v1/auth/password", s.authChangePassword)
 	s.mux.HandleFunc("GET /api/v1/overview", s.overview)
 	s.mux.HandleFunc("GET /api/v1/compose/projects", s.projects)
 	s.mux.HandleFunc("POST /api/v1/compose/projects", s.createProject)
+	s.mux.HandleFunc("GET /api/v1/compose/export", s.exportComposeArchive)
 	s.mux.HandleFunc("GET /api/v1/compose/projects/{key}/deletion", s.previewProjectRemoval)
 	s.mux.HandleFunc("POST /api/v1/compose/projects/{key}/deletion", s.deleteProject)
 	s.mux.HandleFunc("POST /api/v1/compose/projects/{key}/actions", s.projectAction)
 	s.mux.HandleFunc("GET /api/v1/compose/projects/{key}/logs", s.projectLogs)
 	s.mux.HandleFunc("GET /api/v1/compose/projects/{key}/web-access", s.projectWebAccess)
 	s.mux.HandleFunc("PUT /api/v1/compose/projects/{key}/web-access", s.saveProjectWebAccess)
+	s.mux.HandleFunc("DELETE /api/v1/compose/projects/{key}/web-access", s.deleteProjectWebAccess)
 	s.mux.HandleFunc("GET /api/v1/compose/projects/{key}/file", s.getFile)
 	s.mux.HandleFunc("POST /api/v1/compose/projects/{key}/file/validate", s.validateFile)
 	s.mux.HandleFunc("PUT /api/v1/compose/projects/{key}/file", s.saveFile)
 	s.mux.HandleFunc("GET /api/v1/compose/projects/{key}/versions", s.versions)
+	s.mux.HandleFunc("GET /api/v1/compose/projects/{key}/versions/{id}", s.versionContent)
 	s.mux.HandleFunc("POST /api/v1/compose/projects/{key}/versions/{id}/restore", s.restore)
 	s.mux.HandleFunc("GET /api/v1/workspace/roots", s.workspaceRoots)
 	s.mux.HandleFunc("GET /api/v1/workspace/entries", s.workspaceEntries)
@@ -66,8 +72,12 @@ func (s *Server) routes(static http.Handler) {
 	s.mux.HandleFunc("GET /api/v1/images", s.images)
 	s.mux.HandleFunc("DELETE /api/v1/images/{id}", s.deleteImage)
 	s.mux.HandleFunc("GET /api/v1/updates", s.updates)
+	s.mux.HandleFunc("GET /api/v1/updates/status", s.updateCheckStatus)
+	s.mux.HandleFunc("POST /api/v1/updates/check", s.checkImageUpdates)
 	s.mux.HandleFunc("GET /api/v1/updates/tasks", s.updateTasks)
+	s.mux.HandleFunc("POST /api/v1/updates/tasks/{id}/cancel", s.cancelUpdateTask)
 	s.mux.HandleFunc("POST /api/v1/updates/run", s.runUpdate)
+	s.mux.HandleFunc("POST /api/v1/updates/batch", s.runBatchUpdate)
 	s.mux.HandleFunc("GET /api/v1/settings", s.settings)
 	s.mux.HandleFunc("PUT /api/v1/settings", s.putSettings)
 	s.mux.Handle("/", static)
@@ -105,8 +115,14 @@ func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) authSetup(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if !sameOrigin(r) {
+	if !s.sameOrigin(r) {
 		writeError(w, http.StatusForbidden, "ORIGIN_REJECTED", errors.New("request origin is not allowed"))
+		return
+	}
+	ipKey, _ := loginKeys(r, "")
+	if allowed, retry := s.ipLimiter.Allow(ipKey); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(retry.Seconds()))))
+		writeError(w, http.StatusTooManyRequests, "TOO_MANY_ATTEMPTS", errors.New("too many attempts; try again later"))
 		return
 	}
 	var request struct {
@@ -119,6 +135,7 @@ func (s *Server) authSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	result, err := s.auth.Setup(r.Context(), request.SetupToken, request.Username, request.Password)
 	if err != nil {
+		s.ipLimiter.Failure(ipKey)
 		status, code := http.StatusBadRequest, "SETUP_FAILED"
 		if errors.Is(err, authsvc.ErrInvalidSetupToken) {
 			status, code = http.StatusForbidden, "INVALID_SETUP_TOKEN"
@@ -128,13 +145,14 @@ func (s *Server) authSetup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, code, err)
 		return
 	}
+	s.ipLimiter.Success(ipKey)
 	s.setSessionCookie(w, result)
 	writeJSON(w, http.StatusCreated, map[string]any{"data": authStatusResponse{Authenticated: true, Username: result.Username, CSRFToken: result.CSRFToken}})
 }
 
 func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if !sameOrigin(r) {
+	if !s.sameOrigin(r) {
 		writeError(w, http.StatusForbidden, "ORIGIN_REJECTED", errors.New("request origin is not allowed"))
 		return
 	}
@@ -178,6 +196,36 @@ func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	http.SetCookie(w, &http.Cookie{Name: s.auth.CookieName(), Value: "", Path: "/", HttpOnly: true, Secure: s.auth.SecureCookie(), SameSite: http.SameSiteStrictMode, MaxAge: -1, Expires: time.Unix(1, 0)})
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	cookie, err := r.Cookie(s.auth.CookieName())
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "AUTH_REQUIRED", errors.New("authentication required"))
+		return
+	}
+	var request struct {
+		CurrentPassword string `json:"currentPassword"`
+		NewPassword     string `json:"newPassword"`
+	}
+	if !decodeJSON(w, r, &request) {
+		return
+	}
+	if err := s.auth.ChangePassword(r.Context(), cookie.Value, request.CurrentPassword, request.NewPassword); err != nil {
+		switch {
+		case errors.Is(err, authsvc.ErrInvalidCredentials):
+			writeError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", errors.New("当前密码不正确"))
+		case errors.Is(err, authsvc.ErrInvalidPassword):
+			writeError(w, http.StatusBadRequest, "INVALID_PASSWORD", errors.New("新密码长度必须为 12–128 个字符"))
+		case errors.Is(err, authsvc.ErrSamePassword):
+			writeError(w, http.StatusBadRequest, "SAME_PASSWORD", errors.New("新密码不能与当前密码相同"))
+		default:
+			writeError(w, http.StatusInternalServerError, "PASSWORD_CHANGE_FAILED", err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) setSessionCookie(w http.ResponseWriter, result authsvc.Result) {
@@ -306,6 +354,20 @@ func (s *Server) versions(w http.ResponseWriter, r *http.Request) {
 	result, err := s.service.Versions(r.Context(), r.PathValue("key"))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "VERSIONS_FAILED", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": result})
+}
+
+func (s *Server) versionContent(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id < 1 {
+		writeError(w, http.StatusBadRequest, "INVALID_VERSION", errors.New("invalid version id"))
+		return
+	}
+	result, err := s.service.VersionContent(r.Context(), r.PathValue("key"), id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "VERSION_READ_FAILED", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": result})
@@ -460,7 +522,14 @@ func (s *Server) deleteImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.service.DeleteImage(r.Context(), r.PathValue("id")); err != nil {
-		writeError(w, http.StatusConflict, "IMAGE_REFERENCED", err)
+		switch {
+		case errors.Is(err, app.ErrImageNotFound):
+			writeError(w, http.StatusNotFound, "IMAGE_NOT_FOUND", err)
+		case errors.Is(err, app.ErrImageReferenced):
+			writeError(w, http.StatusConflict, "IMAGE_REFERENCED", err)
+		default:
+			writeError(w, http.StatusServiceUnavailable, "IMAGE_DELETE_FAILED", err)
+		}
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -475,21 +544,96 @@ func (s *Server) updates(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"data": result})
 }
 
-func (s *Server) runUpdate(w http.ResponseWriter, r *http.Request) {
-	var request struct {
-		Project string `json:"project"`
-		Service string `json:"service"`
+func (s *Server) updateCheckStatus(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"data": s.service.UpdateCheckStatus()})
+}
+
+func (s *Server) checkImageUpdates(w http.ResponseWriter, r *http.Request) {
+	images, err := s.service.CheckImageUpdates(r.Context())
+	if err != nil {
+		if errors.Is(err, app.ErrUpdateCheckRunning) {
+			writeError(w, http.StatusConflict, "UPDATE_CHECK_RUNNING", err)
+			return
+		}
+		writeError(w, http.StatusServiceUnavailable, "UPDATE_CHECK_FAILED", err)
+		return
 	}
+	available, current, unknown := 0, 0, 0
+	for _, image := range images {
+		switch image.UpdateStatus {
+		case "available":
+			available++
+		case "current":
+			current++
+		default:
+			unknown++
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data": map[string]any{
+			"available": available,
+			"current":   current,
+			"unknown":   unknown,
+			"status":    s.service.UpdateCheckStatus(),
+		},
+	})
+}
+
+func (s *Server) cancelUpdateTask(w http.ResponseWriter, r *http.Request) {
+	if err := s.service.CancelUpdateTask(r.PathValue("id")); err != nil {
+		writeError(w, http.StatusConflict, "UPDATE_CANCEL_FAILED", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) exportComposeArchive(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var buffer bytes.Buffer
+	count, err := s.service.ExportComposeArchive(r.Context(), &buffer)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "COMPOSE_EXPORT_FAILED", err)
+		return
+	}
+	if count == 0 {
+		writeError(w, http.StatusNotFound, "COMPOSE_EXPORT_EMPTY", errors.New("未发现可导出的 Compose 配置文件"))
+		return
+	}
+	filename := fmt.Sprintf("compose-backup-%s.tar.gz", time.Now().Format("20060102-150405"))
+	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buffer.Bytes())
+}
+
+func (s *Server) runUpdate(w http.ResponseWriter, r *http.Request) {
+	var request app.UpdateOptions
 	if !decodeJSON(w, r, &request) {
 		return
 	}
-	result, err := s.service.StartUpdate(r.Context(), request.Project, request.Service)
+	result, err := s.service.StartUpdateWithOptions(r.Context(), request)
 	if err != nil {
 		status, code := http.StatusUnprocessableEntity, "UPDATE_FAILED"
 		if errors.Is(err, app.ErrUpdateAlreadyRunning) {
 			status, code = http.StatusConflict, "UPDATE_ALREADY_RUNNING"
 		}
 		writeError(w, status, code, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"data": result})
+}
+
+func (s *Server) runBatchUpdate(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Projects         []string `json:"projects"`
+		CleanupOldImages bool     `json:"cleanupOldImages"`
+	}
+	if !decodeJSON(w, r, &request) {
+		return
+	}
+	result, err := s.service.StartBatchUpdate(r.Context(), request.Projects, request.CleanupOldImages)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "BATCH_UPDATE_FAILED", err)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"data": result})
@@ -514,6 +658,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.service.PutSettings(r.Context(), values); err != nil {
+		if errors.Is(err, app.ErrInvalidSetting) {
+			writeError(w, http.StatusUnprocessableEntity, "INVALID_SETTING", err)
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "SETTINGS_SAVE_FAILED", err)
 		return
 	}
@@ -550,8 +698,9 @@ func publicError(err error) string {
 		return ""
 	}
 	value := strings.TrimSpace(err.Error())
-	if len(value) > 500 {
-		value = value[:500]
+	runes := []rune(value)
+	if len(runes) > 500 {
+		return string(runes[:500])
 	}
 	return value
 }
@@ -571,7 +720,8 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 		"/api/v1/auth/login":  true,
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, "/api/v1/") || publicPaths[r.URL.Path] {
+		cleanedPath := path.Clean("/" + r.URL.Path)
+		if !strings.HasPrefix(cleanedPath, "/api/") || publicPaths[cleanedPath] {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -594,13 +744,16 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 	})
 }
 
-func sameOrigin(r *http.Request) bool {
+func (s *Server) sameOrigin(r *http.Request) bool {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
 		return true
 	}
 	parsed, err := url.Parse(origin)
 	if err != nil || parsed.Host == "" {
+		return false
+	}
+	if s.auth != nil && s.auth.SecureCookie() && !strings.EqualFold(parsed.Scheme, "https") {
 		return false
 	}
 	return strings.EqualFold(parsed.Host, r.Host)
@@ -640,10 +793,26 @@ func (s *Server) recover(next http.Handler) http.Handler {
 	})
 }
 
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
 func (s *Server) log(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
-		next.ServeHTTP(w, r)
-		s.logger.Info("request", "method", r.Method, "path", r.URL.Path, "duration", time.Since(started))
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/health" && rec.status < 400 {
+			return
+		}
+		s.logger.Info("request", "method", r.Method, "path", r.URL.Path, "status", rec.status, "duration", time.Since(started))
 	})
 }

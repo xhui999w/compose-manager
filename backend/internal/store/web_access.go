@@ -39,3 +39,8 @@ func (s *Store) PutWebAccess(ctx context.Context, key string, cfg access.WebConf
 	_, err = s.db.ExecContext(ctx, `INSERT INTO project_web_access(project_key,config) VALUES(?,?) ON CONFLICT(project_key) DO UPDATE SET config=excluded.config`, key, string(raw))
 	return err
 }
+
+func (s *Store) DeleteWebAccess(ctx context.Context, key string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM project_web_access WHERE project_key = ?`, key)
+	return err
+}

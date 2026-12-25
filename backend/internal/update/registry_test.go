@@ -1,6 +1,13 @@
 package update
 
-import "testing"
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"testing"
+)
 
 func TestParseProxyURL(t *testing.T) {
 	valid := []string{"", "http://192.168.31.126:7890", "https://proxy.example.com:8443"}
@@ -53,5 +60,39 @@ func TestRegistryEndpointsDoNotApplyDockerHubMirrorsElsewhere(t *testing.T) {
 	endpoints := registryEndpoints("ghcr.io", []string{"https://docker.1ms.run"})
 	if len(endpoints) != 1 || endpoints[0] != "https://ghcr.io" {
 		t.Fatalf("registryEndpoints() = %#v", endpoints)
+	}
+}
+
+func TestParseBearerChallengeHandlesQuotedCommas(t *testing.T) {
+	challenge := `Bearer realm="https://auth.example.com/token",service="registry.example.com",scope="repository:org/app:pull,push"`
+	got := parseBearerChallenge(challenge)
+	if got["realm"] != "https://auth.example.com/token" || got["service"] != "registry.example.com" || got["scope"] != "repository:org/app:pull,push" {
+		t.Fatalf("parseBearerChallenge() = %#v", got)
+	}
+}
+
+func TestDigestsIncludesPlatformManifestForMultiArchIndex(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.oci.image.index.v1+json")
+		w.Header().Set("Docker-Content-Digest", "sha256:listdigest")
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"manifests": []map[string]any{
+				{"digest": "sha256:otherarch", "platform": map[string]string{"os": "linux", "architecture": "s390x"}},
+				{"digest": "sha256:hostdigest", "platform": map[string]string{"os": runtime.GOOS, "architecture": runtime.GOARCH}},
+			},
+		})
+	}))
+	defer server.Close()
+	checker := &RegistryChecker{client: server.Client()}
+	digests, err := checker.digestsFromEndpoint(context.Background(), server.URL, "library/nginx", "latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(digests) != 2 || digests[0] != "sha256:listdigest" || digests[1] != "sha256:hostdigest" {
+		t.Fatalf("unexpected digests: %#v", digests)
 	}
 }

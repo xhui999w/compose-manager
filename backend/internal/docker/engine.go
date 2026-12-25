@@ -10,20 +10,26 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/compose-manager/compose-manager/backend/internal/model"
 )
 
-const apiVersion = "v1.43"
+const defaultAPIVersion = "v1.43"
+
+var maxAPIVersionPattern = regexp.MustCompile(`Maximum supported API version is ([0-9]+\.[0-9]+)`)
 
 var ErrUnavailable = errors.New("docker engine unavailable")
 
 type Engine struct {
-	client  *http.Client
-	baseURL string
+	client     *http.Client
+	baseURL    string
+	versionMu  sync.RWMutex
+	apiVersion string
 }
 
 func New(host string) (*Engine, error) {
@@ -42,27 +48,58 @@ func New(host string) (*Engine, error) {
 	default:
 		return nil, fmt.Errorf("unsupported Docker host %q", host)
 	}
-	return &Engine{client: &http.Client{Transport: transport, Timeout: 12 * time.Second}, baseURL: baseURL}, nil
+	return &Engine{client: &http.Client{Transport: transport, Timeout: 12 * time.Second}, baseURL: baseURL, apiVersion: defaultAPIVersion}, nil
+}
+
+func (e *Engine) currentAPIVersion() string {
+	e.versionMu.RLock()
+	version := e.apiVersion
+	e.versionMu.RUnlock()
+	if version == "" {
+		return defaultAPIVersion
+	}
+	return version
+}
+
+func (e *Engine) downgradeAPIVersion(message string) bool {
+	match := maxAPIVersionPattern.FindStringSubmatch(message)
+	if len(match) != 2 {
+		return false
+	}
+	next := "v" + match[1]
+	e.versionMu.Lock()
+	changed := e.apiVersion != next
+	e.apiVersion = next
+	e.versionMu.Unlock()
+	return changed
 }
 
 func (e *Engine) request(ctx context.Context, method, path string, body io.Reader, output any) error {
-	req, err := http.NewRequestWithContext(ctx, method, e.baseURL+"/"+apiVersion+path, body)
-	if err != nil {
-		return err
+	for attempt := 0; attempt < 2; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, method, e.baseURL+"/"+e.currentAPIVersion()+path, body)
+		if err != nil {
+			return err
+		}
+		resp, err := e.client.Do(req)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrUnavailable, err)
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			message, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+			resp.Body.Close()
+			text := strings.TrimSpace(string(message))
+			if attempt == 0 && body == nil && resp.StatusCode == http.StatusBadRequest && e.downgradeAPIVersion(text) {
+				continue
+			}
+			return fmt.Errorf("docker API %s: %s", resp.Status, text)
+		}
+		defer resp.Body.Close()
+		if output == nil || resp.StatusCode == http.StatusNoContent {
+			return nil
+		}
+		return json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(output)
 	}
-	resp, err := e.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("%w: %v", ErrUnavailable, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		message, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
-		return fmt.Errorf("docker API %s: %s", resp.Status, strings.TrimSpace(string(message)))
-	}
-	if output == nil || resp.StatusCode == http.StatusNoContent {
-		return nil
-	}
-	return json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(output)
+	return fmt.Errorf("%w: unable to negotiate Docker API version", ErrUnavailable)
 }
 
 type infoResponse struct {
@@ -226,7 +263,7 @@ func (e *Engine) ContainerLogs(ctx context.Context, id string, tail int) (string
 		tail = 5000
 	}
 	path := "/containers/" + url.PathEscape(id) + "/logs?stdout=true&stderr=true&timestamps=true&tail=" + strconv.Itoa(tail)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.baseURL+"/"+apiVersion+path, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.baseURL+"/"+e.currentAPIVersion()+path, nil)
 	if err != nil {
 		return "", err
 	}

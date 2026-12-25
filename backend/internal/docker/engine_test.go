@@ -1,7 +1,11 @@
 package docker
 
 import (
+	"context"
 	"encoding/binary"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -54,5 +58,32 @@ func TestMemoryUsageUsesLargestCompatibleCacheField(t *testing.T) {
 	data.MemoryStats.Stats.TotalCache = 80
 	if got := memoryUsage(data); got != 20 {
 		t.Fatalf("memoryUsage() = %d, want 20", got)
+	}
+}
+
+func TestEngineNegotiatesLowerAPIVersion(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v1.43/") {
+			http.Error(w, `{"message":"client version 1.43 is too new. Maximum supported API version is 1.41"}`, http.StatusBadRequest)
+			return
+		}
+		if r.URL.Path == "/v1.41/info" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ServerVersion":"20.10.24","NCPU":4,"MemTotal":8589934592}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+	engine, err := New(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := engine.Info(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.DockerVersion != "20.10.24" || engine.currentAPIVersion() != "v1.41" {
+		t.Fatalf("expected negotiated v1.41, got info=%+v api=%s", info, engine.currentAPIVersion())
 	}
 }

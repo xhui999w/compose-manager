@@ -55,6 +55,9 @@ func (r *Runner) RunWithProgress(ctx context.Context, projectKey, file, action, 
 	switch action {
 	case "start", "apply":
 		args = append(args, "up", "-d")
+		if service != "" {
+			args = append(args, service)
+		}
 	case "stop":
 		args = append(args, "stop")
 	case "restart":

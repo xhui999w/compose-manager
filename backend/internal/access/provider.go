@@ -40,6 +40,9 @@ func (ManualProvider) Validate(_ context.Context, config ProviderConfig) error {
 			return fmt.Errorf("manual URL must be an absolute http(s) URL")
 		}
 	}
+	if scheme := strings.TrimSpace(config["scheme"]); scheme != "" && scheme != "http" && scheme != "https" {
+		return fmt.Errorf("manual scheme must be http or https")
+	}
 	return nil
 }
 

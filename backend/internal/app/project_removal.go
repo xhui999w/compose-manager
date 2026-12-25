@@ -89,6 +89,14 @@ func (s *Service) PreviewProjectRemoval(ctx context.Context, key string) (Remova
 	return plan, nil
 }
 
+func isManagerContainer(c dockerapi.RemovalContainer, hostname string) bool {
+	if len(hostname) >= 12 && strings.HasPrefix(c.ID, hostname) {
+		return true
+	}
+	img := strings.ToLower(strings.TrimSpace(c.Image))
+	return img == "compose-manager" || strings.HasPrefix(img, "compose-manager:") || strings.Contains(img, "/compose-manager:") || strings.HasSuffix(img, "/compose-manager")
+}
+
 func (s *Service) removalPlan(ctx context.Context, key string) (RemovalPlan, error) {
 	plan := RemovalPlan{Key: key, Items: []RemovalItem{}, Retained: []string{}}
 	if s.config.DemoMode {
@@ -133,7 +141,7 @@ func (s *Service) removalPlan(ctx context.Context, key string) (RemovalPlan, err
 		if c.Labels["com.docker.compose.project"] != key {
 			continue
 		}
-		if (len(hostname) >= 12 && strings.HasPrefix(c.ID, hostname)) || strings.Contains(c.Image, "/compose-manager:") {
+		if isManagerContainer(c, hostname) {
 			return plan, errors.New("禁止通过面板删除 Compose Manager 自身")
 		}
 		// A matching label alone must not allow removing containers from another directory.
@@ -194,7 +202,7 @@ func (s *Service) removalPlan(ctx context.Context, key string) (RemovalPlan, err
 					continue
 				}
 				// The manager's scan-root mount is expected, but its data/config mounts are protected.
-				manager := (len(hostname) >= 12 && strings.HasPrefix(c.ID, hostname)) || strings.Contains(c.Image, "/compose-manager:")
+				manager := isManagerContainer(c, hostname)
 				scanMount := false
 				for _, root := range s.guard.Roots() {
 					if mount.Source == mapper.host(root) && mount.Destination == root {
@@ -345,9 +353,10 @@ func (s *Service) DeleteProject(ctx context.Context, key string, request Removal
 	}
 	defer s.removalGate.Unlock()
 	s.taskMu.RLock()
-	updating := len(s.activeUpdates) > 0
+	_, projectUpdating := s.activeUpdates[key]
+	anyUpdating := len(s.activeUpdates) > 0
 	s.taskMu.RUnlock()
-	if updating {
+	if projectUpdating || (request.Images && anyUpdating) {
 		return result, errors.New("更新任务尚未结束，暂不能删除")
 	}
 	s.removalTicketMu.Lock()
@@ -457,6 +466,7 @@ func (s *Service) DeleteProject(ctx context.Context, key string, request Removal
 		result.Deleted = append(result.Deleted, "Compose 文件："+plan.File)
 		result.Retained = append(result.Retained, "项目目录及其他文件："+plan.Directory)
 	}
+	_ = s.store.DeleteWebAccess(ctx, key)
 	for _, item := range plan.Items {
 		if item.Kind == "container" {
 			continue

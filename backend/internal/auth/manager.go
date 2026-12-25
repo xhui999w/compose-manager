@@ -32,6 +32,7 @@ var (
 	ErrInvalidSetupToken  = errors.New("invalid setup token")
 	ErrInvalidUsername    = errors.New("username must be 3-32 characters using letters, numbers, dot, underscore, or hyphen")
 	ErrInvalidPassword    = errors.New("password must be 12-128 characters")
+	ErrSamePassword       = errors.New("new password must be different from current password")
 	usernamePattern       = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 )
 
@@ -189,6 +190,40 @@ func (m *Manager) ValidCSRF(session store.Session, token string) bool {
 	return session.CSRFToken != "" && constantTimeEqual(session.CSRFToken, token)
 }
 
+func (m *Manager) ChangePassword(ctx context.Context, sessionToken, currentPassword, newPassword string) error {
+	if err := validatePassword(newPassword); err != nil {
+		return err
+	}
+	if currentPassword == newPassword {
+		return ErrSamePassword
+	}
+	session, err := m.Authenticate(ctx, sessionToken)
+	if err != nil {
+		return ErrInvalidCredentials
+	}
+	user, err := m.store.UserByUsername(ctx, session.Username)
+	if err != nil {
+		return ErrInvalidCredentials
+	}
+	valid, verifyErr := verifyPassword(user.PasswordHash, currentPassword)
+	if verifyErr != nil {
+		m.logger.Error("verify password hash", "error", verifyErr)
+		return ErrInvalidCredentials
+	}
+	if !valid {
+		return ErrInvalidCredentials
+	}
+	newHash, err := hashPassword(newPassword)
+	if err != nil {
+		return err
+	}
+	if err := m.store.UpdateUserPassword(ctx, user.ID, newHash, hashToken(sessionToken)); err != nil {
+		return err
+	}
+	_ = m.store.Audit(ctx, "auth.password-change", "user", user.Username, "success", "password updated and other sessions revoked")
+	return nil
+}
+
 func (m *Manager) newSession(ctx context.Context, user store.User) (Result, error) {
 	sessionToken, err := randomToken(32)
 	if err != nil {
@@ -209,6 +244,10 @@ func validateCredentials(username, password string) error {
 	if len(username) < 3 || len(username) > 32 || !usernamePattern.MatchString(username) {
 		return ErrInvalidUsername
 	}
+	return validatePassword(password)
+}
+
+func validatePassword(password string) error {
 	passwordLength := utf8.RuneCountInString(password)
 	if passwordLength < 12 || passwordLength > 128 || len(password) > 512 {
 		return ErrInvalidPassword

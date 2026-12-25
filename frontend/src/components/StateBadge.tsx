@@ -22,7 +22,7 @@ export function StateBadge({ state }: { state: string }) {
   const label = labels[state] ?? '异常'
   return (
     <Tooltip title={label}>
-      <span className="state-dot" role="img" aria-label={label}>
+      <span className="state-dot" role="img" tabIndex={0} aria-label={label}>
         <span className={`state-dot__circle state-dot__circle--${tones[state] ?? 'warning'}`} />
       </span>
     </Tooltip>

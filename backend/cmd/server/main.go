@@ -56,7 +56,10 @@ func main() {
 	runner := compose.NewRunner(cfg.OperationTimeout)
 	editor := compose.NewEditor(guard, runner, database, cfg.BackupDir)
 	service := app.New(cfg, engine, guard, runner, editor, database)
-	server := &http.Server{Addr: cfg.ListenAddr, Handler: api.New(service, authManager, logger, webassets.Handler()), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 3 * time.Minute, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20}
+	// WriteTimeout is intentionally unbounded at the HTTP server level so long
+	// Compose operations (pull/apply/create) obey CM_OPERATION_TIMEOUT instead of
+	// being terminated prematurely at 3 minutes.
+	server := &http.Server{Addr: cfg.ListenAddr, Handler: api.New(service, authManager, logger, webassets.Handler()), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 0, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20}
 
 	go func() {
 		logger.Info("Compose Manager listening", "address", cfg.ListenAddr, "demo", cfg.DemoMode)
@@ -72,6 +75,8 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	<-stop
+	cancelBackground()
+	service.CancelAllUpdateTasks()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := server.Shutdown(ctx); err != nil {

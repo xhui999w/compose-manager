@@ -68,6 +68,11 @@ CREATE TABLE IF NOT EXISTS project_web_access (
   project_key TEXT PRIMARY KEY,
   config TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS image_update_cache (
+  image_ref TEXT PRIMARY KEY,
+  status TEXT NOT NULL,
+  checked_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS compose_versions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   project_key TEXT NOT NULL,
@@ -180,7 +185,7 @@ func (s *Store) Versions(ctx context.Context, projectKey string) ([]model.Compos
 		return nil, err
 	}
 	defer rows.Close()
-	var result []model.ComposeVersion
+	result := []model.ComposeVersion{}
 	for rows.Next() {
 		var item model.ComposeVersion
 		var created string
@@ -224,7 +229,7 @@ func (s *Store) Updates(ctx context.Context) ([]model.UpdateRecord, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var result []model.UpdateRecord
+	result := []model.UpdateRecord{}
 	for rows.Next() {
 		var item model.UpdateRecord
 		var created string
@@ -238,14 +243,92 @@ func (s *Store) Updates(ctx context.Context) ([]model.UpdateRecord, error) {
 }
 
 func (s *Store) Audit(ctx context.Context, action, targetType, targetID, result, detail string) error {
-	if len(detail) > 2048 {
-		detail = detail[:2048]
-	}
+	detail = truncateUTF8(detail, 2048)
 	_, err := s.db.ExecContext(ctx, `INSERT INTO audit_events(action,target_type,target_id,result,detail,created_at) VALUES(?,?,?,?,?,?)`, action, targetType, targetID, result, detail, time.Now().UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		return fmt.Errorf("write audit event: %w", err)
 	}
 	return nil
+}
+
+func truncateUTF8(value string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(value)
+	if len(runes) <= maxRunes {
+		return value
+	}
+	return string(runes[:maxRunes])
+}
+
+func (s *Store) ImageUpdateStatuses(ctx context.Context) (map[string]string, time.Time, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT image_ref, status, checked_at FROM image_update_cache`)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	defer rows.Close()
+	result := map[string]string{}
+	var latest time.Time
+	for rows.Next() {
+		var ref, status, checked string
+		if err := rows.Scan(&ref, &status, &checked); err != nil {
+			return nil, time.Time{}, err
+		}
+		result[ref] = status
+		if parsed, parseErr := time.Parse(time.RFC3339Nano, checked); parseErr == nil && parsed.After(latest) {
+			latest = parsed
+		}
+	}
+	return result, latest, rows.Err()
+}
+
+func (s *Store) SaveImageUpdateStatuses(ctx context.Context, statuses map[string]string, checkedAt time.Time, replace bool) error {
+	if checkedAt.IsZero() {
+		checkedAt = time.Now().UTC()
+	}
+	timestamp := checkedAt.UTC().Format(time.RFC3339Nano)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if replace {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM image_update_cache`); err != nil {
+			return err
+		}
+	}
+	for ref, status := range statuses {
+		if ref == "" || status == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO image_update_cache(image_ref,status,checked_at) VALUES(?,?,?) ON CONFLICT(image_ref) DO UPDATE SET status=excluded.status, checked_at=excluded.checked_at`, ref, status, timestamp); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) UpdateUserPassword(ctx context.Context, userID int64, passwordHash, keepTokenHash string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := tx.ExecContext(ctx, `UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`, passwordHash, now, userID); err != nil {
+		return err
+	}
+	if keepTokenHash != "" {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?`, userID, keepTokenHash); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, userID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) HasUsers(ctx context.Context) (bool, error) {

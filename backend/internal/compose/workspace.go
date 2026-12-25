@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -24,6 +25,7 @@ type Workspace struct {
 	guard     *PathGuard
 	runner    workspaceRunner
 	backupDir string
+	createMu  sync.Mutex
 }
 
 type workspaceRunner interface {
@@ -222,18 +224,26 @@ func (w *Workspace) CreateProject(ctx context.Context, rootID int, directory, na
 	if cleaned == "" {
 		return CreatedProject{}, errors.New("project directory is required")
 	}
+	w.createMu.Lock()
 	if _, statErr := os.Stat(targetDir); statErr == nil {
+		w.createMu.Unlock()
 		return CreatedProject{}, errors.New("project directory already exists")
 	} else if !os.IsNotExist(statErr) {
+		w.createMu.Unlock()
 		return CreatedProject{}, statErr
 	}
+	createdDirs := collectMissingDirs(targetDir, w.guard.Roots()[rootID])
 	if err := os.MkdirAll(targetDir, 0o750); err != nil {
+		w.createMu.Unlock()
 		return CreatedProject{}, err
 	}
+	w.createMu.Unlock()
 	createdDir := true
 	defer func() {
 		if createdDir {
-			_ = os.Remove(targetDir)
+			for _, dir := range createdDirs {
+				_ = os.Remove(dir)
+			}
 		}
 	}()
 	file := filepath.Join(targetDir, "compose.yaml")
@@ -352,6 +362,24 @@ func writeWorkspaceTemp(destination, content string) (string, error) {
 		return "", err
 	}
 	return path, nil
+}
+
+func collectMissingDirs(target, stopRoot string) []string {
+	stopRoot = filepath.Clean(stopRoot)
+	var missing []string
+	current := filepath.Clean(target)
+	for current != stopRoot && PathContains(stopRoot, current) {
+		if _, err := os.Stat(current); err == nil {
+			break
+		}
+		missing = append(missing, current)
+		parent := filepath.Dir(current)
+		if parent == current {
+			break
+		}
+		current = parent
+	}
+	return missing
 }
 
 func workspaceHash(data []byte) string {

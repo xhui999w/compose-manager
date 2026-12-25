@@ -53,7 +53,8 @@ func (d *Discovery) RemovalInventory(ctx context.Context) ([]RemovalFile, error)
 				return errors.New("扫描文件过多，无法安全确认引用")
 			}
 			if entry.IsDir() {
-				if path != root && (strings.HasPrefix(entry.Name(), ".") || entry.Name() == "backups" || entry.Name() == "node_modules" || entry.Name() == "vendor") {
+				lower := strings.ToLower(entry.Name())
+				if path != root && (strings.HasPrefix(lower, ".") || lower == "backups" || lower == "node_modules" || lower == "vendor") {
 					return filepath.SkipDir
 				}
 				return nil

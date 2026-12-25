@@ -69,6 +69,10 @@ func SamePort(a, b WebConfig) bool {
 // No arbitrary destination, DNS resolution or environment proxy is used.
 func Candidates(containers []model.Container, host, scheme string) []WebCandidate {
 	result := []WebCandidate{}
+	hostIP := net.ParseIP(host)
+	if hostIP == nil {
+		return result
+	}
 	seen := map[string]bool{}
 	if scheme != "https" {
 		scheme = "http"
@@ -78,8 +82,11 @@ func Candidates(containers []model.Container, host, scheme string) []WebCandidat
 			if p.PublicPort == 0 || (p.Type != "tcp" && p.Type != "") {
 				continue
 			}
-			if p.IP != "" && p.IP != "0.0.0.0" && p.IP != "::" && !net.ParseIP(p.IP).Equal(net.ParseIP(host)) {
-				continue
+			if p.IP != "" && p.IP != "0.0.0.0" && p.IP != "::" {
+				portIP := net.ParseIP(p.IP)
+				if portIP == nil || !portIP.Equal(hostIP) {
+					continue
+				}
 			}
 			service := c.Service
 			if service == "" {
@@ -141,7 +148,8 @@ func Detect(ctx context.Context, candidates []WebCandidate, host string, saved *
 			}
 			defer func() { <-semaphore }()
 			c := &result.Candidates[i]
-			if saved != nil && SamePort(c.WebConfig, *saved) {
+			hasSaved := saved != nil && SamePort(c.WebConfig, *saved)
+			if hasSaved {
 				c.WebConfig = *saved
 				c.URL = WebURL(host, *saved)
 			}
@@ -159,6 +167,11 @@ func Detect(ctx context.Context, candidates []WebCandidate, host string, saved *
 				candidate.Scheme = scheme
 				candidate.URL = WebURL(host, candidate.WebConfig)
 				candidate.Status, candidate.HTTPStatus = probe(ctx, client, candidate.URL)
+				// Preserve an explicitly saved self-signed HTTPS endpoint instead of
+				// downgrading it to an HTTP redirect (301/302) on the same port.
+				if hasSaved && best.Scheme == saved.Scheme && best.Status == "certificate" && candidate.Status != "web" {
+					continue
+				}
 				if webRank(candidate.Status) > webRank(best.Status) {
 					best = candidate
 				}

@@ -88,4 +88,30 @@ func TestAuthenticationMiddleware(t *testing.T) {
 	if response.Code != http.StatusNoContent {
 		t.Fatalf("expected authenticated request success, got %d", response.Code)
 	}
+
+	for _, protected := range []struct{ method, url string }{
+		{http.MethodPost, "/api/v1/auth/password"},
+		{http.MethodPost, "/api/v1/updates/check"},
+		{http.MethodPost, "/api/v1/updates/batch"},
+		{http.MethodPost, "/api/v1/updates/tasks/abc/cancel"},
+		{http.MethodGet, "/api/v1/compose/export"},
+		{http.MethodDelete, "/api/v1/compose/projects/sample/web-access"},
+		{http.MethodGet, "/api/v1/compose/projects/sample/versions/1"},
+		{http.MethodGet, "//api/v1/settings"},
+	} {
+		req := httptest.NewRequest(protected.method, protected.url, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s %s must require auth, got %d", protected.method, protected.url, rec.Code)
+		}
+		if protected.method != http.MethodGet {
+			req.AddCookie(&http.Cookie{Name: manager.CookieName(), Value: result.SessionToken})
+			rec = httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s %s must require CSRF, got %d", protected.method, protected.url, rec.Code)
+			}
+		}
+	}
 }

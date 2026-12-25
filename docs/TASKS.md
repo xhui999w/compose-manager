@@ -178,3 +178,18 @@ NAS 验收：旧版部署前 Docker stats 三次为 160.8 / 140.3 / 121.2 MiB，
 - [ ] 确认最低 Docker Engine/Compose v2 版本。
 - [ ] 增加 HTTPS 反向代理与可信来源限制部署示例。
 - [ ] 选择 License、版本号和镜像发布流程。
+
+
+## 维护 — 代码审查修复与日常体验改进
+
+- [x] 修复 `store.Versions`、`store.Updates`、`cloneUpdateTask` 空切片序列化为 JSON `null` 导致的白屏风险，并在前端补充数组兜底与全局 `ErrorBoundary`。
+- [x] 修复 `GET /api/v1/settings` 缺失运行时配置导致前端假默认值覆盖 `CM_NAS_IP` / `CM_COMPOSE_ROOTS` 的问题；`PUT /api/v1/settings` 补齐全部字段校验（返回 422）并支持 `nasIP` / `defaultScheme` / `proxyURL` / `operationTimeoutMinutes` 热更新。
+- [x] 解除 `http.Server.WriteTimeout` 固定 3 分钟硬截断，长操作改由 `CM_OPERATION_TIMEOUT` 控制；优雅关闭时取消后台检查与进行中更新任务。
+- [x] 持久化镜像更新检查状态至 SQLite（`image_update_cache`）避免重启丢失，新增手动触发检查（`POST /api/v1/updates/check`）与状态查询（`GET /api/v1/updates/status`），多架构镜像比对支持 manifest list 与主机平台子 manifest digest。
+- [x] 更新流水线修复单服务更新误拉起全项目的问题、按服务精确记录更新快照、新增任务取消接口（`POST /api/v1/updates/tasks/{id}/cancel`），并将删除阻塞收窄至目标项目或镜像清理场景。
+- [x] 安全与运维加固：新增管理员在线改密并撤销其他会话（`POST /api/v1/auth/password`）；限速器增加硬容量淘汰；`POST /api/v1/auth/setup` 接入 IP 限速；鉴权路径归一化；未知 `/api/*` 返回 404 JSON；屏蔽 `/api/v1/health` 200 刷屏日志并记录状态码；UTF-8 安全截断；编辑器加文件级事务锁、支持历史版本预览对比与 50 份备份轮转；安全删除自保护兼容本地镜像名并在删除后清理残留网页配置；Docker Engine 支持旧版 API 自动降级协商。
+- [x] 前端全面修复与增强：URL 同步路由、顶部/侧栏实时状态与活跃更新角标、Compose 展开子表端口列/日志/单服务更新、底部独立/非 Compose 容器折叠区、彩色 Diff 与自动切页、历史版本预览与恢复并应用、`Ctrl/Cmd+S` 保存与未保存离开提醒、Monaco 深浅主题同步与 JSON/INI/ENV 高亮、日志抽屉浅色可读性修复及行数/关键字过滤/复制/滚底、网页访问清除默认入口与自签名 HTTPS 保护、新建项目模板与目录联动、镜像页筛选清理与 `shortDigest` 修复、全量深色模式及响应式修复、移除未引用的旧 `ContainersPage`。
+- [x] 补齐后端单元测试（密码修改、限速容量上限、多架构 Digest、Docker API 版本协商、设置校验/热更新、更新状态持久化、新增路由鉴权与 CSRF）；CI 补充 `go vet` 与 `pull_request` 检查。
+- [ ] 上述改进在真实绿联 NAS 容器构建与部署后的端到端验收。
+- [x] Compose 卡片展开/收起按钮固定至头部最左侧且展开后保持左对齐，同步收拢展开态“更多”菜单避免跨屏拖动鼠标。
+- [x] 补齐 4 项轻量刚需功能（零新增依赖）：更新弹窗支持按服务指定镜像/切换 Tag（YAML AST 保留注释并经备份/校验/原子保存）与可选更新后自动安全清理替换下的旧镜像；Compose 页支持一键批量串行更新（`POST /api/v1/updates/batch`）；镜像页新增一键清理 0 引用悬空镜像；设置页支持一键打包下载全部 Compose 配置备份 `.tar.gz`（`GET /api/v1/compose/export`，排除 `.env` 密钥）。

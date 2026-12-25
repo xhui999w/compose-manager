@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -22,7 +24,23 @@ import (
 	"github.com/compose-manager/compose-manager/backend/internal/update"
 )
 
+var (
+	ErrInvalidSetting      = errors.New("invalid setting")
+	ErrImageNotFound       = errors.New("image not found")
+	ErrImageReferenced     = errors.New("image is still referenced")
+	ErrUpdateCheckRunning  = errors.New("镜像更新检查正在进行中，请稍后再试")
+	ErrUpdateTaskNotActive = errors.New("更新任务已结束或不存在")
+)
+
+type UpdateCheckStatus struct {
+	Checking      bool       `json:"checking"`
+	LastCheckedAt *time.Time `json:"lastCheckedAt,omitempty"`
+	CheckTime     string     `json:"checkTime"`
+	CheckTimezone string     `json:"checkTimezone"`
+}
+
 type Service struct {
+	configMu        sync.RWMutex
 	config          config.Config
 	docker          *dockerapi.Engine
 	discovery       *compose.Discovery
@@ -34,9 +52,13 @@ type Service struct {
 	checker         *update.RegistryChecker
 	updateMu        sync.RWMutex
 	updateMap       map[string]string
+	lastUpdateCheck time.Time
+	updateCheckMu   sync.Mutex
+	checkingUpdates bool
 	taskMu          sync.RWMutex
 	updateTasks     map[string]*model.UpdateTask
 	activeUpdates   map[string]string
+	taskCancels     map[string]context.CancelFunc
 	webScanMu       sync.Mutex
 	removalGate     sync.RWMutex
 	removalTicketMu sync.Mutex
@@ -46,7 +68,34 @@ type Service struct {
 }
 
 func New(cfg config.Config, engine *dockerapi.Engine, guard *compose.PathGuard, runner *compose.Runner, editor *compose.Editor, store *store.Store) *Service {
-	return &Service{config: cfg, docker: engine, discovery: compose.NewDiscovery(guard), guard: guard, runner: runner, editor: editor, workspace: compose.NewWorkspace(guard, runner, cfg.BackupDir), store: store, checker: update.NewRegistryChecker(cfg.ProxyURL), updateMap: map[string]string{}, updateTasks: map[string]*model.UpdateTask{}, activeUpdates: map[string]string{}}
+	s := &Service{
+		config:        cfg,
+		docker:        engine,
+		discovery:     compose.NewDiscovery(guard),
+		guard:         guard,
+		runner:        runner,
+		editor:        editor,
+		workspace:     compose.NewWorkspace(guard, runner, cfg.BackupDir),
+		store:         store,
+		checker:       update.NewRegistryChecker(cfg.ProxyURL),
+		updateMap:     map[string]string{},
+		updateTasks:   map[string]*model.UpdateTask{},
+		activeUpdates: map[string]string{},
+		taskCancels:   map[string]context.CancelFunc{},
+	}
+	if store != nil {
+		if persisted, checkedAt, err := store.ImageUpdateStatuses(context.Background()); err == nil && len(persisted) > 0 {
+			s.updateMap = persisted
+			s.lastUpdateCheck = checkedAt
+		}
+	}
+	return s
+}
+
+func (s *Service) currentConfig() config.Config {
+	s.configMu.RLock()
+	defer s.configMu.RUnlock()
+	return s.config
 }
 
 func (s *Service) Health(ctx context.Context) map[string]any {
@@ -132,11 +181,12 @@ func (s *Service) projects(ctx context.Context, display bool) ([]model.Project, 
 	if webErr != nil {
 		return nil, webErr
 	}
+	cfg := s.currentConfig()
 	updateStatuses := s.updateStatusSnapshot()
 	for _, project := range projects {
-		enrichProject(project, s.config.NASIP, s.config.DefaultScheme)
-		if cfg, ok := webConfigs[project.Key]; ok {
-			project.InternalURL = access.ResolveSaved(project.Containers, s.config.NASIP, cfg)
+		enrichProject(project, cfg.NASIP, cfg.DefaultScheme)
+		if webCfg, ok := webConfigs[project.Key]; ok {
+			project.InternalURL = access.ResolveSaved(project.Containers, cfg.NASIP, webCfg)
 		}
 		project.UpdateStatus, project.UpdateCount = summarizeProjectUpdates(projectImages[project.Key], updateStatuses)
 		result = append(result, *project)
@@ -310,6 +360,13 @@ func (s *Service) SaveFile(ctx context.Context, key, content, baseSHA string, ap
 
 func (s *Service) Versions(ctx context.Context, key string) ([]model.ComposeVersion, error) {
 	return s.store.Versions(ctx, key)
+}
+
+func (s *Service) VersionContent(ctx context.Context, key string, id int64) (compose.VersionContent, error) {
+	if s.config.DemoMode {
+		return compose.VersionContent{}, errors.New("demo mode has no version backup files")
+	}
+	return s.editor.ReadVersion(ctx, key, id)
 }
 
 func (s *Service) Restore(ctx context.Context, key string, id int64, baseSHA string, apply bool) (compose.SaveResult, error) {
@@ -499,10 +556,10 @@ func (s *Service) DeleteImage(ctx context.Context, id string) error {
 		}
 	}
 	if !found {
-		return errors.New("image not found")
+		return ErrImageNotFound
 	}
 	if len(running)+len(stopped)+len(compose) > 0 {
-		return fmt.Errorf("image is still referenced by running=%d stopped=%d compose=%d", len(running), len(stopped), len(compose))
+		return fmt.Errorf("%w: running=%d stopped=%d compose=%d", ErrImageReferenced, len(running), len(stopped), len(compose))
 	}
 	if s.config.DemoMode {
 		return errors.New("demo mode is read-only")
@@ -516,12 +573,49 @@ func (s *Service) DeleteImage(ctx context.Context, id string) error {
 	return err
 }
 
+func (s *Service) UpdateCheckStatus() UpdateCheckStatus {
+	cfg := s.currentConfig()
+	s.updateCheckMu.Lock()
+	checking := s.checkingUpdates
+	s.updateCheckMu.Unlock()
+	s.updateMu.RLock()
+	last := s.lastUpdateCheck
+	s.updateMu.RUnlock()
+	result := UpdateCheckStatus{
+		Checking:      checking,
+		CheckTime:     cfg.UpdateCheckTime,
+		CheckTimezone: cfg.UpdateCheckTimezone,
+	}
+	if !last.IsZero() {
+		copyLast := last
+		result.LastCheckedAt = &copyLast
+	}
+	return result
+}
+
 func (s *Service) CheckImageUpdates(ctx context.Context) ([]model.ImageReference, error) {
+	s.updateCheckMu.Lock()
+	if s.checkingUpdates {
+		s.updateCheckMu.Unlock()
+		return nil, ErrUpdateCheckRunning
+	}
+	s.checkingUpdates = true
+	s.updateCheckMu.Unlock()
+	defer func() {
+		s.updateCheckMu.Lock()
+		s.checkingUpdates = false
+		s.updateCheckMu.Unlock()
+	}()
+
 	images, err := s.Images(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if s.config.DemoMode {
+		now := time.Now().UTC()
+		s.updateMu.Lock()
+		s.lastUpdateCheck = now
+		s.updateMu.Unlock()
 		return images, nil
 	}
 	mirrors, _ := s.docker.RegistryMirrors(ctx)
@@ -534,10 +628,14 @@ func (s *Service) CheckImageUpdates(ctx context.Context) ([]model.ImageReference
 		wait.Add(1)
 		go func(index int) {
 			defer wait.Done()
-			semaphore <- struct{}{}
+			select {
+			case semaphore <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
 			defer func() { <-semaphore }()
-			remote, digestErr := s.checker.Digest(ctx, images[index].Repository+":"+images[index].Tag, mirrors...)
-			if digestErr != nil {
+			remoteDigests, digestErr := s.checker.Digests(ctx, images[index].Repository+":"+images[index].Tag, mirrors...)
+			if digestErr != nil || len(remoteDigests) == 0 {
 				images[index].UpdateStatus = "unknown"
 				return
 			}
@@ -547,19 +645,42 @@ func (s *Service) CheckImageUpdates(ctx context.Context) ([]model.ImageReference
 			}
 			if local == "" {
 				images[index].UpdateStatus = "unknown"
-			} else if local != remote {
-				images[index].UpdateStatus = "available"
-			} else {
+				return
+			}
+			matched := false
+			for _, remote := range remoteDigests {
+				if local == remote {
+					matched = true
+					break
+				}
+			}
+			if matched {
 				images[index].UpdateStatus = "current"
+			} else {
+				images[index].UpdateStatus = "available"
 			}
 		}(index)
 	}
 	wait.Wait()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	now := time.Now().UTC()
+	nextStatuses := make(map[string]string, len(images))
 	s.updateMu.Lock()
 	for _, image := range images {
-		s.updateMap[canonicalImageRef(image.Repository+":"+image.Tag)] = image.UpdateStatus
+		if image.Repository == "<none>" {
+			continue
+		}
+		ref := canonicalImageRef(image.Repository + ":" + image.Tag)
+		s.updateMap[ref] = image.UpdateStatus
+		nextStatuses[ref] = image.UpdateStatus
 	}
+	s.lastUpdateCheck = now
 	s.updateMu.Unlock()
+	if s.store != nil {
+		_ = s.store.SaveImageUpdateStatuses(context.Background(), nextStatuses, now, true)
+	}
 	available, current, unknown := 0, 0, 0
 	for _, image := range images {
 		switch image.UpdateStatus {
@@ -571,7 +692,9 @@ func (s *Service) CheckImageUpdates(ctx context.Context) ([]model.ImageReference
 			unknown++
 		}
 	}
-	_ = s.store.Audit(ctx, "image.update-check", "images", "all", "success", fmt.Sprintf("available=%d current=%d unknown=%d", available, current, unknown))
+	if s.store != nil {
+		_ = s.store.Audit(ctx, "image.update-check", "images", "all", "success", fmt.Sprintf("available=%d current=%d unknown=%d", available, current, unknown))
+	}
 	return images, nil
 }
 
@@ -599,18 +722,36 @@ func (s *Service) markUpdatedImagesCurrent(projectKey, service string, container
 	if len(references) == 0 {
 		return
 	}
+	updated := make(map[string]string, len(references))
 	s.updateMu.Lock()
 	for reference := range references {
 		s.updateMap[reference] = "current"
+		updated[reference] = "current"
 	}
 	s.updateMu.Unlock()
+	if s.store != nil {
+		_ = s.store.SaveImageUpdateStatuses(context.Background(), updated, time.Now().UTC(), false)
+	}
 }
 
 var ErrUpdateAlreadyRunning = errors.New("update task is already running")
 
+type UpdateOptions struct {
+	Project          string            `json:"project"`
+	Service          string            `json:"service"`
+	ImageOverrides   map[string]string `json:"imageOverrides,omitempty"`
+	CleanupOldImages bool              `json:"cleanupOldImages,omitempty"`
+}
+
 func (s *Service) StartUpdate(ctx context.Context, key, service string) (model.UpdateTask, error) {
+	return s.StartUpdateWithOptions(ctx, UpdateOptions{Project: key, Service: service})
+}
+
+func (s *Service) StartUpdateWithOptions(ctx context.Context, opts UpdateOptions) (model.UpdateTask, error) {
 	s.removalGate.RLock()
 	defer s.removalGate.RUnlock()
+	key := strings.TrimSpace(opts.Project)
+	service := strings.TrimSpace(opts.Service)
 	project, err := s.Project(ctx, key)
 	if err != nil {
 		return model.UpdateTask{}, err
@@ -618,25 +759,143 @@ func (s *Service) StartUpdate(ctx context.Context, key, service string) (model.U
 	if project.ConfigFile == "" && !s.config.DemoMode {
 		return model.UpdateTask{}, errors.New("Compose file path is unavailable")
 	}
-	id, err := updateTaskID()
+	if len(opts.ImageOverrides) > 0 && !s.config.DemoMode {
+		if s.editor == nil {
+			return model.UpdateTask{}, errors.New("Compose editor is unavailable")
+		}
+		if _, changed, rewriteErr := s.editor.UpdateImages(ctx, project.Key, project.ConfigFile, opts.ImageOverrides); rewriteErr != nil {
+			return model.UpdateTask{}, rewriteErr
+		} else if changed {
+			s.invalidateReadCaches()
+			if s.store != nil {
+				_ = s.store.Audit(ctx, "compose.image-tag-update", "project", key, "success", fmt.Sprintf("services=%d", len(opts.ImageOverrides)))
+			}
+		}
+	}
+	id, task, err := s.enqueueUpdateTask(key, service)
 	if err != nil {
 		return model.UpdateTask{}, err
 	}
+	go s.runUpdateTask(id, key, opts.CleanupOldImages)
+	return task, nil
+}
+
+func (s *Service) StartBatchUpdate(ctx context.Context, projectKeys []string, cleanupOldImages bool) ([]model.UpdateTask, error) {
+	s.removalGate.RLock()
+	defer s.removalGate.RUnlock()
+	if len(projectKeys) == 0 {
+		return nil, errors.New("请至少选择一个需要更新的项目")
+	}
+	if len(projectKeys) > 50 {
+		return nil, errors.New("单次批量更新最多选择 50 个项目")
+	}
+	projects, err := s.projects(ctx, false)
+	if err != nil && len(projects) == 0 {
+		return nil, err
+	}
+	validProjects := make(map[string]model.Project, len(projects))
+	for _, project := range projects {
+		validProjects[project.Key] = project
+	}
+	seen := map[string]bool{}
+	queued := make([]model.UpdateTask, 0, len(projectKeys))
+	type pendingRun struct {
+		id, key string
+	}
+	runs := make([]pendingRun, 0, len(projectKeys))
+	for _, rawKey := range projectKeys {
+		key := strings.TrimSpace(rawKey)
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		project, ok := validProjects[key]
+		if !ok || (project.ConfigFile == "" && !s.config.DemoMode) {
+			continue
+		}
+		id, task, enqueueErr := s.enqueueUpdateTask(key, "")
+		if enqueueErr != nil {
+			continue
+		}
+		queued = append(queued, task)
+		runs = append(runs, pendingRun{id: id, key: key})
+	}
+	if len(queued) == 0 {
+		return nil, errors.New("所选项目均已在更新中或缺少有效的 Compose 文件")
+	}
+	// Run batch items strictly sequentially to keep NAS memory and bandwidth bounded.
+	go func() {
+		for _, item := range runs {
+			if s.isTaskAlreadyFinished(item.id) {
+				continue
+			}
+			s.runUpdateTask(item.id, item.key, cleanupOldImages)
+		}
+	}()
+	return queued, nil
+}
+
+func (s *Service) enqueueUpdateTask(key, service string) (string, model.UpdateTask, error) {
+	id, err := updateTaskID()
+	if err != nil {
+		return "", model.UpdateTask{}, err
+	}
 	now := time.Now().UTC()
 	task := &model.UpdateTask{ID: id, Project: key, Service: service, Status: "queued", Stage: "queued", Progress: 0, Message: "等待开始", Output: []string{}, CreatedAt: now, UpdatedAt: now}
-	taskKey := key
 	s.taskMu.Lock()
-	if _, exists := s.activeUpdates[taskKey]; exists {
+	if _, exists := s.activeUpdates[key]; exists {
 		s.taskMu.Unlock()
-		return model.UpdateTask{}, ErrUpdateAlreadyRunning
+		return "", model.UpdateTask{}, ErrUpdateAlreadyRunning
 	}
 	s.pruneUpdateTasksLocked(100)
 	s.updateTasks[id] = task
-	s.activeUpdates[taskKey] = id
+	s.activeUpdates[key] = id
 	result := cloneUpdateTask(task)
 	s.taskMu.Unlock()
-	go s.runUpdateTask(id, taskKey)
-	return result, nil
+	return id, result, nil
+}
+
+func (s *Service) isTaskAlreadyFinished(id string) bool {
+	s.taskMu.RLock()
+	defer s.taskMu.RUnlock()
+	task := s.updateTasks[id]
+	return task == nil || (task.Status != "queued" && task.Status != "running")
+}
+
+func (s *Service) CancelUpdateTask(id string) error {
+	s.taskMu.Lock()
+	cancel, hasCancel := s.taskCancels[id]
+	task := s.updateTasks[id]
+	if task == nil || (task.Status != "queued" && task.Status != "running") {
+		s.taskMu.Unlock()
+		return ErrUpdateTaskNotActive
+	}
+	if !hasCancel {
+		// Task is still queued (e.g. waiting in a batch queue) and has not started yet.
+		now := time.Now().UTC()
+		task.Status, task.Stage, task.Message, task.Error = "failed", "failed", "更新已取消", "用户取消了排队中的更新任务"
+		task.UpdatedAt, task.FinishedAt = now, &now
+		delete(s.activeUpdates, task.Project)
+		s.taskMu.Unlock()
+		return nil
+	}
+	task.Message = "正在取消更新…"
+	task.UpdatedAt = time.Now().UTC()
+	s.taskMu.Unlock()
+	cancel()
+	return nil
+}
+
+func (s *Service) CancelAllUpdateTasks() {
+	s.taskMu.RLock()
+	cancels := make([]context.CancelFunc, 0, len(s.taskCancels))
+	for _, cancel := range s.taskCancels {
+		cancels = append(cancels, cancel)
+	}
+	s.taskMu.RUnlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 }
 
 func (s *Service) UpdateTasks() []model.UpdateTask {
@@ -650,22 +909,44 @@ func (s *Service) UpdateTasks() []model.UpdateTask {
 	return result
 }
 
-func (s *Service) runUpdateTask(id, taskKey string) {
+func (s *Service) runUpdateTask(id, taskKey string, cleanupOldImages bool) {
 	defer s.invalidateReadCaches()
-	s.removalGate.RLock()
-	defer s.removalGate.RUnlock()
 	timeout := s.operationTimeout() * 3
 	if timeout <= 0 {
 		timeout = 6 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
+	s.taskMu.Lock()
+	if s.taskCancels == nil {
+		s.taskCancels = map[string]context.CancelFunc{}
+	}
+	s.taskCancels[id] = cancel
+	s.taskMu.Unlock()
+	defer func() {
+		cancel()
+		s.taskMu.Lock()
+		delete(s.taskCancels, id)
+		s.taskMu.Unlock()
+	}()
 	s.setUpdateTask(id, "running", "pulling", 8, "正在下载镜像", "")
 	if s.config.DemoMode {
-		time.Sleep(150 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			s.finishUpdateTask(id, taskKey, "failed", "failed", 8, "更新已取消", "用户取消了更新任务")
+			return
+		case <-time.After(150 * time.Millisecond):
+		}
 		s.appendUpdateTaskOutput(id, "演示模式：镜像下载完成")
 		s.setUpdateTask(id, "running", "applying", 72, "正在重新创建容器", "")
-		time.Sleep(150 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			s.finishUpdateTask(id, taskKey, "failed", "failed", 72, "更新已取消", "用户取消了更新任务")
+			return
+		case <-time.After(150 * time.Millisecond):
+		}
+		if cleanupOldImages {
+			s.appendUpdateTaskOutput(id, "演示模式：已跳过旧镜像清理")
+		}
 		s.finishUpdateTask(id, taskKey, "success", "completed", 100, "更新完成", "")
 		return
 	}
@@ -678,37 +959,72 @@ func (s *Service) runUpdateTask(id, taskKey string) {
 	}
 	beforeContainers, _ := s.docker.Containers(ctx)
 	beforeImages, _ := s.docker.Images(ctx)
-	record := model.UpdateRecord{Project: task.Project, Service: task.Service, Status: "running"}
-	record.OldImage, record.OldDigest = updateSnapshot(task.Project, task.Service, beforeContainers, beforeImages)
 	output, updateErr := s.runner.RunWithProgress(ctx, task.Project, project.ConfigFile, "pull", task.Service, 0, func(line string) { s.appendUpdateTaskOutput(id, line) })
 	if updateErr == nil {
 		s.setUpdateTask(id, "running", "applying", 72, "正在重新创建容器", "")
-		output, updateErr = s.runner.RunWithProgress(ctx, task.Project, project.ConfigFile, "apply", "", 0, func(line string) { s.appendUpdateTaskOutput(id, line) })
+		output, updateErr = s.runner.RunWithProgress(ctx, task.Project, project.ConfigFile, "apply", task.Service, 0, func(line string) { s.appendUpdateTaskOutput(id, line) })
 	}
+	var afterContainers []model.Container
+	var afterImages []model.ImageReference
 	if updateErr == nil {
 		s.setUpdateTask(id, "running", "checking", 92, "正在检查容器状态", "")
-		afterContainers, containersErr := s.docker.Containers(ctx)
-		afterImages, imagesErr := s.docker.Images(ctx)
+		var containersErr, imagesErr error
+		afterContainers, containersErr = s.docker.Containers(ctx)
+		afterImages, imagesErr = s.docker.Images(ctx)
 		if containersErr != nil || imagesErr != nil {
 			updateErr = errors.Join(containersErr, imagesErr)
 		} else {
-			record.NewImage, record.NewDigest = updateSnapshot(task.Project, task.Service, afterContainers, afterImages)
 			s.markUpdatedImagesCurrent(task.Project, task.Service, afterContainers)
 		}
 	}
 	if updateErr != nil {
-		record.Status = "failed"
-		record.Error = sanitizeError(updateErr.Error() + " " + output)
+		statusMessage := "更新失败"
+		errText := publicTaskError(updateErr)
+		if errors.Is(ctx.Err(), context.Canceled) {
+			statusMessage = "更新已取消"
+			errText = "用户取消了更新任务"
+		}
+		oldImage, oldDigest := updateSnapshot(task.Project, task.Service, beforeContainers, beforeImages)
+		record := model.UpdateRecord{Project: task.Project, Service: task.Service, OldImage: oldImage, OldDigest: oldDigest, Status: "failed", Error: sanitizeError(errText + " " + output)}
 		_, _ = s.store.AddUpdate(context.Background(), record)
-		s.finishUpdateTask(id, taskKey, "failed", "failed", s.updateTask(id).Progress, "更新失败", publicTaskError(updateErr))
+		s.finishUpdateTask(id, taskKey, "failed", "failed", s.updateTask(id).Progress, statusMessage, errText)
 		return
 	}
-	record.Status = "success"
-	if _, err := s.store.AddUpdate(context.Background(), record); err != nil {
-		s.finishUpdateTask(id, taskKey, "failed", "failed", 96, "更新记录保存失败", publicTaskError(err))
-		return
+	records := buildUpdateRecords(task.Project, task.Service, beforeContainers, beforeImages, afterContainers, afterImages)
+	for _, record := range records {
+		if _, err := s.store.AddUpdate(context.Background(), record); err != nil {
+			s.finishUpdateTask(id, taskKey, "failed", "failed", 96, "更新记录保存失败", publicTaskError(err))
+			return
+		}
+	}
+	if cleanupOldImages {
+		s.cleanupReplacedImages(ctx, id, task.Project, task.Service, beforeContainers, afterContainers)
 	}
 	s.finishUpdateTask(id, taskKey, "success", "completed", 100, "更新完成", "")
+}
+
+func (s *Service) cleanupReplacedImages(ctx context.Context, taskID, projectKey, service string, beforeContainers, afterContainers []model.Container) {
+	afterIDs := make(map[string]bool)
+	for _, c := range afterContainers {
+		if c.Project == projectKey && (service == "" || c.Service == service) && c.ImageID != "" {
+			afterIDs[c.ImageID] = true
+		}
+	}
+	seen := make(map[string]bool)
+	for _, c := range beforeContainers {
+		if c.Project != projectKey || (service != "" && c.Service != service) {
+			continue
+		}
+		if c.ImageID == "" || afterIDs[c.ImageID] || seen[c.ImageID] {
+			continue
+		}
+		seen[c.ImageID] = true
+		if err := s.DeleteImage(ctx, c.ImageID); err != nil {
+			s.appendUpdateTaskOutput(taskID, fmt.Sprintf("旧镜像 %s 已保留（%s）", dockerapi.ShortID(c.ImageID), err.Error()))
+		} else {
+			s.appendUpdateTaskOutput(taskID, fmt.Sprintf("已安全清理替换下的旧镜像 %s", dockerapi.ShortID(c.ImageID)))
+		}
+	}
 }
 
 func (s *Service) setUpdateTask(id, status, stage string, progress int, message, taskError string) {
@@ -776,7 +1092,11 @@ func (s *Service) pruneUpdateTasksLocked(limit int) {
 
 func cloneUpdateTask(task *model.UpdateTask) model.UpdateTask {
 	result := *task
-	result.Output = append([]string(nil), task.Output...)
+	if len(task.Output) == 0 {
+		result.Output = []string{}
+	} else {
+		result.Output = append([]string(nil), task.Output...)
+	}
 	return result
 }
 
@@ -801,10 +1121,18 @@ func sanitizeTaskLine(value string) string {
 		return -1
 	}, value)
 	value = strings.TrimSpace(value)
-	if len(value) > 500 {
-		value = value[:500]
+	return truncateUTF8(value, 500)
+}
+
+func truncateUTF8(value string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
 	}
-	return value
+	runes := []rune(value)
+	if len(runes) <= maxRunes {
+		return value
+	}
+	return string(runes[:maxRunes])
 }
 
 func publicTaskError(err error) string {
@@ -817,35 +1145,117 @@ func publicTaskError(err error) string {
 func (s *Service) Updates(ctx context.Context) ([]model.UpdateRecord, error) {
 	return s.store.Updates(ctx)
 }
+
 func (s *Service) Settings(ctx context.Context) (map[string]any, error) {
 	values, err := s.store.Settings(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if _, exists := values["proxyURL"]; !exists {
-		values["proxyURL"] = s.config.ProxyURL
+	cfg := s.currentConfig()
+	defaults := map[string]any{
+		"dockerHost":              cfg.DockerHost,
+		"composeRoots":            strings.Join(cfg.ComposeRoots, ","),
+		"nasIP":                   cfg.NASIP,
+		"defaultScheme":           cfg.DefaultScheme,
+		"externalURL":             "",
+		"proxyURL":                cfg.ProxyURL,
+		"operationTimeoutMinutes": int(s.operationTimeout() / time.Minute),
+		"density":                 "compact",
+		"updateCheckTime":         cfg.UpdateCheckTime,
+		"updateCheckTimezone":     cfg.UpdateCheckTimezone,
 	}
-	if _, exists := values["operationTimeoutMinutes"]; !exists {
-		values["operationTimeoutMinutes"] = int(s.operationTimeout() / time.Minute)
+	for key, fallback := range defaults {
+		if _, exists := values[key]; !exists {
+			values[key] = fallback
+		}
 	}
 	return values, nil
 }
+
 func (s *Service) PutSettings(ctx context.Context, values map[string]any) error {
 	allowed := map[string]bool{"dockerHost": true, "composeRoots": true, "nasIP": true, "updateInterval": true, "defaultScheme": true, "externalURL": true, "density": true, "proxyURL": true, "operationTimeoutMinutes": true}
 	for key := range values {
 		if !allowed[key] {
-			return fmt.Errorf("unsupported setting %q", key)
+			return fmt.Errorf("%w: unsupported setting %q", ErrInvalidSetting, key)
+		}
+	}
+	if raw, ok := values["dockerHost"]; ok {
+		host, isStr := raw.(string)
+		host = strings.TrimSpace(host)
+		if !isStr || host == "" || !(strings.HasPrefix(host, "unix://") || strings.HasPrefix(host, "tcp://") || strings.HasPrefix(host, "http://") || strings.HasPrefix(host, "https://")) {
+			return fmt.Errorf("%w: Docker Socket 地址必须以 unix://、tcp://、http:// 或 https:// 开头", ErrInvalidSetting)
+		}
+		values["dockerHost"] = host
+	}
+	if raw, ok := values["composeRoots"]; ok {
+		rootsStr, isStr := raw.(string)
+		if !isStr {
+			return fmt.Errorf("%w: Compose 扫描目录格式无效", ErrInvalidSetting)
+		}
+		parts := strings.Split(rootsStr, ",")
+		cleaned := make([]string, 0, len(parts))
+		for _, part := range parts {
+			if p := strings.TrimSpace(part); p != "" {
+				cleaned = append(cleaned, p)
+			}
+		}
+		if len(cleaned) == 0 {
+			return fmt.Errorf("%w: 至少需要配置一个 Compose 扫描目录", ErrInvalidSetting)
+		}
+		values["composeRoots"] = strings.Join(cleaned, ",")
+	}
+	newNASIP := ""
+	hasNASIP := false
+	if raw, ok := values["nasIP"]; ok {
+		ipStr, isStr := raw.(string)
+		ipStr = strings.TrimSpace(ipStr)
+		if !isStr || net.ParseIP(ipStr) == nil {
+			return fmt.Errorf("%w: NAS 内网 IP 必须是有效的 IPv4 或 IPv6 地址", ErrInvalidSetting)
+		}
+		values["nasIP"] = ipStr
+		newNASIP = ipStr
+		hasNASIP = true
+	}
+	newScheme := ""
+	hasScheme := false
+	if raw, ok := values["defaultScheme"]; ok {
+		schemeStr, isStr := raw.(string)
+		if !isStr || (schemeStr != "http" && schemeStr != "https") {
+			return fmt.Errorf("%w: 默认协议只能为 http 或 https", ErrInvalidSetting)
+		}
+		newScheme = schemeStr
+		hasScheme = true
+	}
+	if raw, ok := values["externalURL"]; ok {
+		extStr, isStr := raw.(string)
+		if !isStr {
+			return fmt.Errorf("%w: 外网 URL 格式无效", ErrInvalidSetting)
+		}
+		extStr = strings.TrimSpace(extStr)
+		if extStr != "" {
+			parsed, err := url.ParseRequestURI(extStr)
+			if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+				return fmt.Errorf("%w: 外网 URL 必须是有效的 http:// 或 https:// 地址", ErrInvalidSetting)
+			}
+		}
+		values["externalURL"] = extStr
+	}
+	if raw, ok := values["density"]; ok {
+		densityStr, isStr := raw.(string)
+		if !isStr || (densityStr != "compact" && densityStr != "comfortable") {
+			return fmt.Errorf("%w: 页面紧凑度只能为 compact 或 comfortable", ErrInvalidSetting)
 		}
 	}
 	proxyURL, hasProxy := values["proxyURL"]
 	if hasProxy {
 		proxyString, ok := proxyURL.(string)
 		if !ok {
-			return errors.New("代理地址格式无效")
+			return fmt.Errorf("%w: 代理地址格式无效", ErrInvalidSetting)
 		}
 		if _, err := update.ParseProxyURL(proxyString); err != nil {
-			return err
+			return fmt.Errorf("%w: %v", ErrInvalidSetting, err)
 		}
+		values["proxyURL"] = strings.TrimSpace(proxyString)
 	}
 	timeoutValue, hasTimeout := values["operationTimeoutMinutes"]
 	timeoutMinutes := 0
@@ -853,19 +1263,36 @@ func (s *Service) PutSettings(ctx context.Context, values map[string]any) error 
 		var ok bool
 		timeoutMinutes, ok = numberSetting(timeoutValue)
 		if !ok || timeoutMinutes < 2 || timeoutMinutes > 60 {
-			return errors.New("更新超时必须为 2～60 分钟的整数")
+			return fmt.Errorf("%w: 更新超时必须为 2～60 分钟的整数", ErrInvalidSetting)
 		}
 	}
 	if err := s.store.PutSettings(ctx, values); err != nil {
 		return err
 	}
 	if hasProxy {
-		if err := s.checker.SetProxy(proxyURL.(string)); err != nil {
+		if err := s.checker.SetProxy(values["proxyURL"].(string)); err != nil {
 			return err
 		}
 	}
 	if hasTimeout && s.runner != nil {
 		s.runner.SetTimeout(time.Duration(timeoutMinutes) * time.Minute)
+	}
+	if hasNASIP || hasScheme || hasProxy || hasTimeout {
+		s.configMu.Lock()
+		if hasNASIP {
+			s.config.NASIP = newNASIP
+		}
+		if hasScheme {
+			s.config.DefaultScheme = newScheme
+		}
+		if hasProxy {
+			s.config.ProxyURL = values["proxyURL"].(string)
+		}
+		if hasTimeout {
+			s.config.OperationTimeout = time.Duration(timeoutMinutes) * time.Minute
+		}
+		s.configMu.Unlock()
+		s.invalidateReadCaches()
 	}
 	return nil
 }
@@ -1018,23 +1445,104 @@ func normalizeImageReferences(image *model.ImageReference) {
 
 func sanitizeError(value string) string {
 	value = strings.ReplaceAll(value, "\x00", "")
-	if len(value) > 2048 {
-		return value[:2048]
-	}
-	return value
+	return truncateUTF8(value, 2048)
 }
 
-func updateSnapshot(projectKey, service string, containers []model.Container, images []model.ImageReference) (string, string) {
+type serviceImageState struct {
+	image  string
+	digest string
+}
+
+func serviceImageMap(projectKey, service string, containers []model.Container, images []model.ImageReference) map[string]serviceImageState {
+	digestByID := make(map[string]string, len(images))
+	for _, image := range images {
+		if image.Digest != "" {
+			digestByID[image.ID] = image.Digest
+		}
+	}
+	result := map[string]serviceImageState{}
 	for _, container := range containers {
 		if container.Project != projectKey || (service != "" && container.Service != service) {
 			continue
 		}
-		for _, image := range images {
-			if image.ID == container.ImageID {
-				return container.Image, image.Digest
-			}
+		svcKey := container.Service
+		if svcKey == "" {
+			svcKey = container.Name
 		}
-		return container.Image, container.ImageID
+		if _, exists := result[svcKey]; exists {
+			continue
+		}
+		digest := digestByID[container.ImageID]
+		if digest == "" {
+			digest = container.ImageID
+		}
+		result[svcKey] = serviceImageState{image: container.Image, digest: digest}
 	}
-	return "", ""
+	return result
+}
+
+func buildUpdateRecords(projectKey, service string, beforeContainers []model.Container, beforeImages []model.ImageReference, afterContainers []model.Container, afterImages []model.ImageReference) []model.UpdateRecord {
+	before := serviceImageMap(projectKey, service, beforeContainers, beforeImages)
+	after := serviceImageMap(projectKey, service, afterContainers, afterImages)
+	keys := make([]string, 0, len(after))
+	seen := map[string]bool{}
+	for k := range after {
+		seen[k] = true
+		keys = append(keys, k)
+	}
+	for k := range before {
+		if !seen[k] {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	changed := []model.UpdateRecord{}
+	for _, svc := range keys {
+		b := before[svc]
+		a := after[svc]
+		if b.image != a.image || b.digest != a.digest {
+			changed = append(changed, model.UpdateRecord{
+				Project:   projectKey,
+				Service:   svc,
+				OldImage:  b.image,
+				OldDigest: b.digest,
+				NewImage:  a.image,
+				NewDigest: a.digest,
+				Status:    "success",
+			})
+		}
+	}
+	if len(changed) > 0 {
+		return changed
+	}
+	oldImage, oldDigest := updateSnapshot(projectKey, service, beforeContainers, beforeImages)
+	newImage, newDigest := updateSnapshot(projectKey, service, afterContainers, afterImages)
+	return []model.UpdateRecord{{
+		Project:   projectKey,
+		Service:   service,
+		OldImage:  oldImage,
+		OldDigest: oldDigest,
+		NewImage:  newImage,
+		NewDigest: newDigest,
+		Status:    "success",
+	}}
+}
+
+func updateSnapshot(projectKey, service string, containers []model.Container, images []model.ImageReference) (string, string) {
+	states := serviceImageMap(projectKey, service, containers, images)
+	if len(states) == 0 {
+		return "", ""
+	}
+	if service != "" {
+		if st, ok := states[service]; ok {
+			return st.image, st.digest
+		}
+	}
+	keys := make([]string, 0, len(states))
+	for k := range states {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	st := states[keys[0]]
+	return st.image, st.digest
 }

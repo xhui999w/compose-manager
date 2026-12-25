@@ -48,6 +48,21 @@ func (l *Limiter) Failure(key string) {
 				delete(l.attempts, candidate)
 			}
 		}
+		// Hard cap: evict earliest-expiring entries if active keys still fill the map
+		// so randomized username/IP bursts cannot grow memory without bound.
+		for len(l.attempts) >= limiterCleanupThreshold {
+			var oldestKey string
+			var oldestReset time.Time
+			for candidate, item := range l.attempts {
+				if oldestKey == "" || item.reset.Before(oldestReset) {
+					oldestKey, oldestReset = candidate, item.reset
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(l.attempts, oldestKey)
+		}
 	}
 	item, exists := l.attempts[key]
 	if !exists || now.After(item.reset) {

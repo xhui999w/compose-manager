@@ -121,4 +121,9 @@ func TestDetectHTTPSAndAmbiguousWebPorts(t *testing.T) {
 	if result.Candidates[0].Status != "certificate" || result.Candidates[0].Scheme != "https" {
 		t.Fatal(result)
 	}
+	saved := candidate.WebConfig
+	result = Detect(context.Background(), []WebCandidate{candidate}, "127.0.0.1", &saved)
+	if result.Candidates[0].Scheme != "https" || result.Candidates[0].Status != "certificate" {
+		t.Fatalf("saved self-signed https must be preserved, got %+v", result.Candidates[0])
+	}
 }
